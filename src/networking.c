@@ -4146,6 +4146,7 @@ void initThreadedIO(void) {
             exit(1);
         }
         io_threads[i] = tid;
+        serverLog(LL_WARNING,"[INSTRUMENT] initThreadedIO: created IO thread %d", i);
     }
 }
 
@@ -4199,6 +4200,8 @@ int stopThreadedIOIfNeeded(void) {
     if (server.io_threads_num == 1) return 1;
 
     if (pending < (server.io_threads_num*2)) {
+        serverLog(LL_WARNING,"[INSTRUMENT] stopThreadedIOIfNeeded: pending=%d < threshold=%d, degrade to single-thread",
+            pending, server.io_threads_num*2);
         if (server.io_threads_active) stopThreadedIO();
         return 1;
     } else {
@@ -4258,10 +4261,15 @@ int handleClientsWithPendingWritesUsingThreads(void) {
     /* Give the start condition to the waiting threads, by setting the
      * start condition atomic var. */
     io_threads_op = IO_THREADS_OP_WRITE;
+    serverLog(LL_WARNING,"[INSTRUMENT] Fan-out WRITE: pending=%d threads=%d",
+        processed, server.io_threads_num);
     for (int j = 1; j < server.io_threads_num; j++) {
         int count = listLength(io_threads_list[j]);
+        serverLog(LL_WARNING,"[INSTRUMENT] Fan-out: thread[%d] assigned %d clients", j, count);
         setIOPendingCount(j, count);
     }
+    serverLog(LL_WARNING,"[INSTRUMENT] Fan-out: thread[0](main) assigned %d clients",
+        (int)listLength(io_threads_list[0]));
 
     /* Also use the main thread to process a slice of clients. */
     listRewind(io_threads_list[0],&li);

@@ -4475,6 +4475,8 @@ void sentinelCheckSubjectivelyDown(sentinelRedisInstance *ri) {
     {
         /* Is subjectively down */
         if ((ri->flags & SRI_S_DOWN) == 0) {
+            serverLog(LL_WARNING,"[INSTRUMENT] SDOWN: name=%s elapsed=%lldms down_after=%lldms",
+                ri->name, (long long)elapsed, (long long)ri->down_after_period);
             sentinelEvent(LL_WARNING,"+sdown",ri,"%@");
             ri->s_down_since_time = mstime();
             ri->flags |= SRI_S_DOWN;
@@ -4516,6 +4518,8 @@ void sentinelCheckObjectivelyDown(sentinelRedisInstance *master) {
     /* Set the flag accordingly to the outcome. */
     if (odown) {
         if ((master->flags & SRI_O_DOWN) == 0) {
+            serverLog(LL_WARNING,"[INSTRUMENT] ODOWN: master=%s quorum=%u/%u",
+                master->name, quorum, master->quorum);
             sentinelEvent(LL_WARNING,"+odown",master,"%@ #quorum %d/%d",
                 quorum, master->quorum);
             master->flags |= SRI_O_DOWN;
@@ -4642,6 +4646,8 @@ char *sentinelVoteLeader(sentinelRedisInstance *master, uint64_t req_epoch, char
 
     if (master->leader_epoch < req_epoch && sentinel.current_epoch <= req_epoch)
     {
+        serverLog(LL_WARNING,"[INSTRUMENT] VOTE: master=%s epoch=%llu runid=%.8s",
+            master->name, (unsigned long long)req_epoch, req_runid);
         sdsfree(master->leader);
         master->leader = sdsnew(req_runid);
         master->leader_epoch = sentinel.current_epoch;
@@ -5218,6 +5224,9 @@ void sentinelFailoverStateMachine(sentinelRedisInstance *ri) {
     serverAssert(ri->flags & SRI_MASTER);
 
     if (!(ri->flags & SRI_FAILOVER_IN_PROGRESS)) return;
+
+    serverLog(LL_WARNING,"[INSTRUMENT] FSM: master=%s state=%d",
+        ri->name, ri->failover_state);
 
     switch(ri->failover_state) {
         case SENTINEL_FAILOVER_STATE_WAIT_START:
