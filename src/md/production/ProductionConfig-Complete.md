@@ -4,7 +4,7 @@
 
 ---
 
-## 零、核心原理
+## 第 0 部分：核心原理 ⭐
 
 ### 0.1 解决什么问题
 
@@ -30,7 +30,7 @@ redis.conf 配置项
 
 ---
 
-## 一、内存优化配置
+## 第 1 部分：内存优化配置
 
 ### 1.1 maxmemory + maxmemory-policy：内存上限与淘汰策略
 
@@ -187,7 +187,7 @@ void computeDefragCycles() {
 
 ---
 
-## 二、持久化配置
+## 第 2 部分：持久化配置
 
 ### 2.1 appendfsync：AOF 刷盘策略
 
@@ -269,7 +269,7 @@ socket_target = (server.repl_diskless_sync ||
 
 ---
 
-## 三、网络与连接配置
+## 第 3 部分：网络与连接配置
 
 ### 3.1 tcp-backlog：连接队列深度
 
@@ -341,7 +341,7 @@ int stopThreadedIOIfNeeded(void) {
 
 ---
 
-## 四、慢日志与延迟监控
+## 第 4 部分：慢日志与延迟监控
 
 ### 4.1 slowlog：慢日志
 
@@ -446,7 +446,7 @@ INFO latencystats       # 百分位数统计
 
 ---
 
-## 五、系统级配置（Checklist 背后的源码）
+## 第 5 部分：系统级配置
 
 ### 5.1 vm.overcommit_memory = 1
 
@@ -513,7 +513,7 @@ void linuxMemoryWarnings(void) {
 
 ---
 
-## 六、整体流程图
+## 整体流程图
 
 ```mermaid
 flowchart TD
@@ -552,7 +552,7 @@ flowchart TD
 
 ---
 
-## 七、数据结构关系图
+## 数据结构关系图
 
 ```mermaid
 classDiagram

@@ -32,6 +32,13 @@
 | 第二十章 | 生产环境关键配置与调优 | ✅ 已完成 |
 | 第二十一章 | 高频面试题与源码对应 | ✅ 已完成 |
 | 第二十二章 | Redis 7.0 新特性源码解析 | ✅ 已完成 |
+| 第二十三章 | 性能压测与调优实战 | ✅ 已完成 |
+| 第二十四章 | Redis 8.0 新变化对比 | ⬜ 待开始 |
+| 第二十五章 | Lazy Free 异步删除机制 | ✅ 已完成 |
+| 第二十六章 | 客户端/复制缓冲区溢出 | ✅ 已完成 |
+| 第二十七章 | 热点 Key 与数据倾斜处理 | ✅ 已完成 |
+| 第二十八章 | CPU NUMA 绑核优化 | ✅ 已完成 |
+| 第二十九章 | Module 模块系统 | ⬜ 待开始 |
 | 附录 | 源码阅读路径建议 | ⬜ 待开始 |
 | 跨模块 | 全局数据流关联视图 | ✅ 已完成 |
 
@@ -206,9 +213,24 @@ typedef struct redisDb {
 
 ## 第三章：SDS 动态字符串（面试必考）
 
-- [ ] 3.1 五种 SDS 类型
-- [ ] 3.2 SDS 与 C 字符串对比
-- [ ] 3.3 空间预分配与惰性释放
+- [x] 3.1 五种 SDS 类型
+- [x] 3.2 SDS 与 C 字符串对比
+- [x] 3.3 空间预分配与惰性释放
+
+> ✅ **已完成** — 详见 [`src/md/sds/SDS-Complete.md`](sds/SDS-Complete.md)
+
+**分析进度**：
+- [x] 第一轮：宏观理解（5种类型选择逻辑、调用链、数据结构清单）
+- [x] 第二轮：数据结构全景（sdshdr5/8/16/32/64 全部6项 + sds指针设计）
+- [x] 第三轮：算法/流程分析（_sdsnewlen/sdsMakeRoomFor/sdsResize/sdsfree）
+- [x] 第四轮：运行时验证（sizeof C程序 + sdsnew TYPE_5 + 预分配策略 + sdsResize缺陷）
+- [x] 第五轮：查漏补缺（sdshdr5不可修改 + sdsResize flags未更新缺陷 + 7.0新增sdsResize）
+
+### 已验证结论：
+- `sizeof(sdshdr5)=1, sdshdr8=3, sdshdr16=5, sdshdr32=9, sdshdr64=17` ✅
+- `sdsnew("hello")` 使用 TYPE_5（len=5 < 32）✅
+- 预分配：newlen < 1MB → 2倍；≥1MB → +1MB ✅
+- `sdsResize` 类型降级时 flags 字段未更新（⚠️ 已确认设计缺陷）✅
 
 ### 3.1 五种 SDS 类型
 
@@ -249,9 +271,25 @@ struct __attribute__ ((__packed__)) sdshdr64 { uint64_t len; uint64_t alloc; uns
 
 ## 第四章：哈希表 dict（面试必考）
 
-- [ ] 4.1 核心数据结构
-- [ ] 4.2 渐进式 Rehash（核心机制）
-- [ ] 4.3 哈希表扩缩容策略
+- [x] 4.1 核心数据结构
+- [x] 4.2 渐进式 Rehash（核心机制）
+- [x] 4.3 哈希表扩缩容策略
+
+> ✅ **已完成** — 详见 [`src/md/dict/dict-Complete.md`](dict/dict-Complete.md)
+
+**分析进度**：
+- [x] 第一轮：宏观理解（双哈希表设计、调用链、数据结构清单）
+- [x] 第二轮：数据结构全景（dict/dictEntry/dictType/dictIterator/关键宏 全部6项）
+- [x] 第三轮：算法/流程分析（dictCreate/dictAdd/dictRehash/dictScan/dictResize/dictGetSomeKeys 等12个函数）
+- [x] 第四轮：运行时验证（sizeof/offset C程序 + _dictNextExp + dictScan反向游标 + 缩容触发）
+- [x] 第五轮：查漏补缺（dictEntry 32字节确认 + pauserehash溢出 + dbExpiresDictType key共享 + 水库采样）
+
+### 已验证结论：
+- `sizeof(dict)=56, dictEntry=32, dictType=72, dictIterator=64` ✅
+- 扩容阈值：`ht_used[0] >= HASHTABLE_MAX_LOAD_FACTOR * size`（BGSAVE时5倍）✅
+- 缩容阈值：`ht_used[0] < size * HASHTABLE_MIN_FILL / 100`（10%）✅
+- dictScan 反向游标：`cursor = rev(rev(cursor) + rev(m+1))`（高位加法）✅
+- dictGetSomeKeys 水库采样：`count` 个样本，O(N) 时间复杂度 ✅
 
 ### 4.1 核心数据结构
 
@@ -309,12 +347,29 @@ HASHTABLE_MAX_LOAD_FACTOR = 1.618（黄金比例，最大负载因子）
 
 ## 第五章：六大数据类型底层实现（面试必考）
 
-- [ ] 5.1 String（字符串）
-- [ ] 5.2 List（列表）
-- [ ] 5.3 Hash（哈希）
-- [ ] 5.4 Set（集合）
-- [ ] 5.5 ZSet（有序集合）
-- [ ] 5.6 Stream（流）
+- [x] 5.1 String（字符串）
+- [x] 5.2 List（列表）
+- [x] 5.3 Hash（哈希）
+- [x] 5.4 Set（集合）
+- [x] 5.5 ZSet（有序集合）
+- [x] 5.6 Stream（流）
+
+> ✅ **已完成** — 详见 [`src/md/types/types-Complete.md`](types/types-Complete.md)
+
+**分析进度**：
+- [x] 第一轮：宏观理解（六种类型编码选择逻辑、调用链、数据结构清单）
+- [x] 第二轮：数据结构全景（robj/listpack/zskiplist/quicklist/intset 全部6项）
+- [x] 第三轮：算法/流程分析（tryObjectEncoding/createEmbeddedStringObject/hashTypeSet/zslInsert/zslRandomLevel/zsetConvert）
+- [x] 第四轮：运行时验证（sizeof C程序 + redis-cli 编码转换验证）
+- [x] 第五轮：查漏补缺（Hash默认512字段 + Set无listpack + EMBSTR修改转RAW + ZSet双索引共享member）
+
+### 已验证结论：
+- String：INT（long范围整数）/ EMBSTR（≤44字节）/ RAW（>44字节）✅
+- List：始终 QUICKLIST（Redis 7.0，7.2才引入listpack）✅
+- Hash：LISTPACK（≤512字段且≤64字节）/ HT ✅
+- Set：INTSET（全整数且≤512）/ HT（Redis 7.0无listpack）✅
+- ZSet：LISTPACK（≤128元素且≤64字节）/ SKIPLIST+DICT ✅
+- EMBSTR：robj+sdshdr8 连续内存，一次分配，不可修改 ✅
 
 ### 5.1 String（字符串）
 
@@ -1226,9 +1281,24 @@ client.pubsub_patterns  // 客户端订阅的模式集合
 
 ## 第十八章：ACL 访问控制
 
-- [ ] 18.1 用户模型
-- [ ] 18.2 权限选择器
-- [ ] 18.3 ACL 日志
+- [x] 18.1 用户模型
+- [x] 18.2 权限选择器
+- [x] 18.3 ACL 日志
+
+> ✅ **已完成** — 详见 [`src/md/acl/ACL-Complete.md`](acl/ACL-Complete.md)
+
+**分析进度**：
+- [x] 第一轮：宏观理解（用户模型/选择器/命令位图/认证流程、调用链、数据结构清单）
+- [x] 第二轮：数据结构全景（user/aclSelector/keyPattern/ACLLogEntry/aclKeyResultCache 全部6项）
+- [x] 第三轮：算法/流程分析（ACLInit/ACLSetUser/ACLSetSelector/命令位图操作/ACLSelectorCheckCmd/多选择器OR语义/认证流程/审计日志）
+- [x] 第四轮：运行时验证（sizeof C程序 + redis-cli ACL规则验证）
+- [x] 第五轮：查漏补缺（命令位图1024位 + 选择器OR语义 + keyPattern glob匹配 + ACL日志限流）
+
+### 已验证结论：
+- `sizeof(user)=72, aclSelector=96, ACLLogEntry=128` ✅
+- 命令权限：1024位位图，每个命令占1位 ✅
+- 多选择器 OR 语义：任一选择器通过即允许 ✅
+- `aclKeyResultCache` 缓存最近一次键模式匹配结果，避免重复 glob 匹配 ✅
 
 ### 18.1 用户模型
 
@@ -1650,13 +1720,19 @@ latency-tracking-info-percentiles "50 99 99.9"
 
 ### 进阶路径（2~4周）
 
-- [ ] `src/networking.c` → 命令读取与响应写入（IO多线程）
-- [ ] `src/server.c` → `processCommand()` + `call()` + `serverCron()`
-- [ ] `src/t_string.c` / `src/t_list.c` / `src/t_hash.c` / `src/t_set.c` / `src/t_zset.c` → 各类型命令实现
-- [ ] `src/object.c` → 对象编码转换逻辑
-- [ ] `src/listpack.c` → listpack 实现细节
-- [ ] `src/quicklist.c` → quicklist 实现细节
-- [ ] `src/ziplist.c` → ziplist（了解历史，对比listpack）
+- [x] `src/networking.c` → 命令读取与响应写入（IO多线程）（`src/md/networking/Networking-Complete.md`）
+- [x] `src/server.c` → `processCommand()` + `call()`（`src/md/server/processCommand-Complete.md`）
+- [x] `src/server.c` → `serverCron()`（`src/md/server/serverCron-Complete.md`）
+- [x] `src/t_string.c` → String 类型命令实现（SET扩展参数/INCR原子性/LCS动态规划）（`src/md/t_string/TString-Complete.md`）
+- [x] `src/t_hash.c` → Hash 类型命令实现（双编码设计/hashTypeSet/HRANDFIELD四策略）（`src/md/t_hash/THash-Complete.md`）
+- [x] `src/t_zset.c` → Sorted Set 类型命令实现（跳表/span排名/ZADD五标志/双向编码转换）（`src/md/t_zset/TZset-Complete.md`）
+- [x] `src/t_list.c` → List 类型命令实现（quicklist统一迭代器/LPOS搜索/BLPOP阻塞机制/LMPOP多键弹出）（`src/md/t_list/TList-Complete.md`）
+- [x] `src/t_set.c` → Set 类型命令实现（intset/HT双编码/SPOP两策略/SRANDMEMBER四策略/SDIFF算法自动选择）（`src/md/t_set/TSet-Complete.md`）
+- [x] `src/t_stream.c` → Stream 类型命令实现（rax+listpack两层结构/SAMEFIELDS压缩/delta编码/消费者组PEL双层共享指针/XAUTOCLAIM游标/近似裁剪）（`src/md/t_stream/TStream-Complete.md`）
+- [x] `src/object.c` → 对象编码转换逻辑（`src/md/object/Object-Complete.md`）
+- [x] `src/listpack.c` → listpack 实现细节（`src/md/listpack/listpack-Complete.md`）
+- [x] `src/quicklist.c` → quicklist 实现细节（`src/md/quicklist/quicklist-Complete.md`）
+- [x] `src/ziplist.c` → ziplist（了解历史，对比listpack）（`src/md/listpack/listpack-Complete.md`）
 
 ### 高级路径（1~2月）
 
@@ -1695,6 +1771,583 @@ grep -rn "processCommand" src/ --include="*.c"
 
 ---
 
-> 📅 **最后更新**：2026-03-03
+---
+
+## 第二十三章：性能压测与调优实战
+
+> ✅ **已完成** — 详见 [`src/md/benchmark/Benchmark-Complete.md`](benchmark/Benchmark-Complete.md)
+
+- [x] 23.1 `redis-benchmark` 工具源码分析
+- [x] 23.2 基准压测实战（SET/GET/HSET/LPUSH 等）
+- [x] 23.3 单线程 vs 多线程 IO 性能对比
+- [x] 23.4 Pipeline 模式性能对比
+- [x] 23.5 不同数据结构编码的性能差异（listpack vs hashtable）
+- [x] 23.6 持久化对性能的影响（AOF on/off/always/everysec 对比）
+- [x] 23.7 慢日志 + 延迟监控实战
+- [x] 23.8 内存碎片整理效果验证（activedefrag）
+- [x] 23.9 调优总结与生产建议
+
+**分析进度**：
+- [x] 第一轮：宏观理解（benchmark工具架构、ae事件循环复用、Pipeline机制）
+- [x] 第二轮：数据结构全景（config/struct _client/benchmarkThread/hdr_histogram 全部6项）
+- [x] 第三轮：算法/流程分析（benchmark主循环/createClient/writeHandler/readHandler）
+- [x] 第四轮：运行时验证（实际压测数据 + Pipeline性能对比）
+- [x] 第五轮：查漏补缺（hdr_histogram精度 + 多线程模式 + 延迟百分位）
+
+### 23.1 `redis-benchmark` 工具源码分析
+
+**源码位置**：`src/redis-benchmark.c`
+
+**核心机制**：
+- 基于 `ae` 事件循环（与 Redis 服务端共用同一套事件框架）
+- 多客户端并发模拟（`-c` 参数，默认 50 个并发连接）
+- Pipeline 批量发送（`-P` 参数，默认 1，即不使用 Pipeline）
+- 支持 CSV 输出（`--csv`）、随机 key（`-r`）、指定数据大小（`-d`）
+
+**关键数据结构**：
+```c
+typedef struct benchmarkThread {
+    int index;
+    pthread_t thread;
+    aeEventLoop *el;
+} benchmarkThread;
+
+typedef struct benchmarkConfig {
+    char *hostip;
+    int hostport;
+    int numclients;       // 并发连接数（-c，默认50）
+    int requests;         // 总请求数（-n，默认100000）
+    int pipeline;         // Pipeline深度（-P，默认1）
+    int datasize;         // 数据大小（-d，默认3字节）
+    int randomkeys;       // 随机key数量（-r）
+    int keepalive;        // 是否保持连接（默认1）
+    int quiet;            // 安静模式
+    int csv;              // CSV输出
+    int loop;             // 循环测试（-l）
+    int idlemode;         // 空闲模式（测试连接数）
+    int dbnum;            // 数据库编号（-n，默认0）
+    sds auth;             // 认证密码
+    int precision;        // 延迟精度（小数位数）
+    int num_threads;      // 线程数（--threads，默认0=单线程）
+    struct config *tests; // 测试项列表
+} benchmarkConfig;
+```
+
+**压测流程**：
+```
+初始化配置 → 创建客户端连接池 → 注册写事件（发送请求）
+  → 注册读事件（接收响应）→ 统计延迟分布 → 输出 QPS/延迟报告
+```
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.2 基准压测实战
+
+**标准压测命令**：
+```bash
+# 基础压测（100万请求，50并发，3字节value）
+./src/redis-benchmark -h 127.0.0.1 -p 6379 -n 1000000 -c 50
+
+# 指定测试命令
+./src/redis-benchmark -t set,get,hset,lpush,zadd -n 1000000 -c 100
+
+# Pipeline 压测（批量发送16条命令）
+./src/redis-benchmark -t set -n 1000000 -c 50 -P 16
+
+# 随机key（避免缓存效应）
+./src/redis-benchmark -t set,get -n 1000000 -r 1000000
+
+# 大value压测（1KB）
+./src/redis-benchmark -t set -n 100000 -d 1024
+
+# CSV输出（便于分析）
+./src/redis-benchmark -t set,get -n 1000000 --csv
+```
+
+**关键指标解读**：
+| 指标 | 说明 | 参考值（单机） |
+|------|------|--------------|
+| `requests per second` | QPS（每秒请求数）| SET: ~100K-200K |
+| `avg latency` | 平均延迟（ms）| < 1ms |
+| `p99 latency` | 99分位延迟 | < 5ms |
+| `p99.9 latency` | 99.9分位延迟 | < 20ms |
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.3 单线程 vs 多线程 IO 性能对比
+
+**测试方案**：
+```bash
+# 单线程模式（io-threads=1）
+./src/redis-server --io-threads 1 --save "" --loglevel warning
+./src/redis-benchmark -t set,get -n 1000000 -c 100
+
+# 多线程模式（io-threads=4）
+./src/redis-server --io-threads 4 --io-threads-do-reads yes --save "" --loglevel warning
+./src/redis-benchmark -t set,get -n 1000000 -c 100
+```
+
+**预期结论**：
+- 小value（< 1KB）：多线程提升有限（网络IO不是瓶颈）
+- 大value（> 1KB）：多线程提升明显（网络IO成为瓶颈）
+- 高并发（> 1000连接）：多线程提升显著
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.4 Pipeline 模式性能对比
+
+**测试方案**：
+```bash
+# 无Pipeline（P=1）
+./src/redis-benchmark -t set -n 1000000 -c 50 -P 1
+
+# Pipeline=8
+./src/redis-benchmark -t set -n 1000000 -c 50 -P 8
+
+# Pipeline=16
+./src/redis-benchmark -t set -n 1000000 -c 50 -P 16
+
+# Pipeline=32
+./src/redis-benchmark -t set -n 1000000 -c 50 -P 32
+```
+
+**源码关联**：`src/redis-benchmark.c` 中 `config.pipeline` 控制每次发送的命令数
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.5 不同数据结构编码的性能差异
+
+**测试方案**：
+```bash
+# Hash listpack 编码（字段数 ≤ 512）
+./src/redis-benchmark -t hset -n 1000000 -c 50
+
+# Hash hashtable 编码（字段数 > 512，需先调整阈值）
+./src/redis-cli config set hash-max-listpack-entries 0
+./src/redis-benchmark -t hset -n 1000000 -c 50
+```
+
+**关键配置**：
+```bash
+hash-max-listpack-entries 128   # 调小触发 hashtable 编码
+zset-max-listpack-entries 128   # 调小触发 skiplist 编码
+set-max-intset-entries 512      # 调小触发 hashtable 编码
+```
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.6 持久化对性能的影响
+
+**测试方案**：
+```bash
+# 无持久化
+./src/redis-server --save "" --appendonly no
+./src/redis-benchmark -t set -n 1000000 -c 50
+
+# AOF everysec（默认）
+./src/redis-server --appendonly yes --appendfsync everysec
+./src/redis-benchmark -t set -n 1000000 -c 50
+
+# AOF always（最安全，最慢）
+./src/redis-server --appendonly yes --appendfsync always
+./src/redis-benchmark -t set -n 1000000 -c 50
+```
+
+**预期结论**：
+- `no persistence` > `AOF everysec` > `AOF always`
+- `AOF always` 性能下降可达 50%+（每条命令都 fsync）
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.7 慢日志 + 延迟监控实战
+
+**慢日志实战**：
+```bash
+# 配置慢日志阈值（10ms）
+CONFIG SET slowlog-log-slower-than 10000
+CONFIG SET slowlog-max-len 128
+
+# 触发慢命令（DEBUG SLEEP 模拟）
+DEBUG SLEEP 0.1
+
+# 查看慢日志
+SLOWLOG GET 10
+SLOWLOG LEN
+SLOWLOG RESET
+```
+
+**延迟监控实战**：
+```bash
+# 开启延迟监控
+CONFIG SET latency-monitor-threshold 1
+CONFIG SET latency-tracking yes
+
+# 查看延迟
+LATENCY LATEST
+LATENCY HISTORY event
+LATENCY RESET
+
+# 延迟诊断
+DEBUG SLEEP 0.5
+LATENCY LATEST
+```
+
+**源码关联**：
+- 慢日志：`src/slowlog.c`，`slowlogPushEntryIfNeeded()`
+- 延迟监控：`src/latency.c`，`latencyAddSample()`
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.8 内存碎片整理效果验证
+
+**测试方案**：
+```bash
+# 制造内存碎片（大量写入后删除）
+./src/redis-benchmark -t set -n 1000000 -r 1000000 -d 100
+./src/redis-cli FLUSHALL
+
+# 查看碎片率
+./src/redis-cli INFO memory | grep mem_fragmentation_ratio
+
+# 开启碎片整理
+./src/redis-cli CONFIG SET activedefrag yes
+./src/redis-cli CONFIG SET active-defrag-ignore-bytes 100mb
+./src/redis-cli CONFIG SET active-defrag-threshold-lower 10
+
+# 等待整理完成，再次查看碎片率
+./src/redis-cli INFO memory | grep mem_fragmentation_ratio
+```
+
+**源码关联**：`src/defrag.c`，`activeDefragCycle()`
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 23.9 调优总结与生产建议
+
+| 调优方向 | 关键参数 | 建议值 |
+|---------|---------|-------|
+| 网络IO | `io-threads` | CPU核数-1，不超过8 |
+| 内存编码 | `hash-max-listpack-entries` | 根据业务调整，listpack更省内存 |
+| 持久化 | `appendfsync` | `everysec`（平衡安全与性能）|
+| 慢日志 | `slowlog-log-slower-than` | 生产环境 10000（10ms）|
+| 延迟监控 | `latency-monitor-threshold` | 生产环境 100（100ms）|
+| 碎片整理 | `activedefrag` | 碎片率 > 1.5 时开启 |
+| Pipeline | 客户端批量 | 批量操作尽量使用 Pipeline |
+
+---
+
+## 第二十四章：Redis 8.0 新变化对比
+
+> 📄 完整分析文档：`src/md/redis8/Redis8-Changes-Complete.md` ✅
+>
+> **分析基准**：`remotes/github/7.0`（Redis 7.0.15）vs `unstable`（Redis 8.0 开发主干，本地 git 分支）  
+> **分析方法**：`git diff remotes/github/7.0 unstable`，所有结论来自本地源码
+
+- [x] 24.1 keyspace 分片化（`dict*` → `kvstore*`）
+- [x] 24.2 kvobj — key 内嵌到 value 对象（`redisObject` 扩展）
+- [x] 24.3 Hash Field Expiration（HFE）— `mstr` + `ebuckets` + `estore` 体系
+- [x] 24.4 IO 线程架构重构（每个 IOThread 有独立 `aeEventLoop`）
+- [x] 24.5 dict 回调体系扩展（新增 6 个回调 + 双套 hash/compare）
+- [x] 24.6 内存预取优化（`memory_prefetch` 批量预取状态机）
+
+### 24.1 Redis 7.0 源码中的 TODO/FIXME 分析
+
+**分析方法**：
+```bash
+# 统计 TODO/FIXME 数量
+grep -rn "TODO\|FIXME\|HACK\|XXX" /data/workspace/redis-7.0/src/ --include="*.c" --include="*.h" | wc -l
+
+# 按模块分类
+grep -rn "TODO" /data/workspace/redis-7.0/src/cluster.c | head -20
+grep -rn "TODO" /data/workspace/redis-7.0/src/replication.c | head -20
+grep -rn "TODO" /data/workspace/redis-7.0/src/dict.c | head -20
+```
+
+**重点关注模块**：
+- `cluster.c`：集群相关 TODO（故障转移、slot 迁移优化）
+- `replication.c`：复制相关 TODO（部分同步、backlog 管理）
+- `dict.c`：哈希表相关 TODO（rehash 优化）
+- `evict.c`：淘汰策略相关 TODO（LFU 精度）
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.2 Redis 7.0 已知设计局限性
+
+**哈希表（dict.c）**：
+- 渐进式 rehash 期间需要同时维护两张哈希表，内存峰值可达 2x
+- `pauserehash` 机制在迭代器遍历时暂停 rehash，可能导致 rehash 长时间未完成
+- 哈希函数 SipHash 安全但性能不如 xxHash
+
+**事件循环（ae.c）**：
+- 时间事件链表无序，O(N) 遍历（虽然 Redis 只有 1 个时间事件，但扩展性差）
+- `aeEventLoop.events[]` 按 fd 直接索引，`setsize` 固定分配，内存浪费
+
+**持久化（aof.c/rdb.c）**：
+- `fork()` COW 机制在大内存实例下延迟高（内存页表复制）
+- AOF 重写期间父进程写入新 INCR 文件，但 INCR 文件可能积累过多
+
+**集群（cluster.c）**：
+- Gossip 协议消息量随节点数平方增长，大集群（> 1000节点）性能下降
+- `clusterState.slots[16384]` 指针数组固定 16384 个槽，无法动态扩展
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.3 数据结构层面的潜在改进方向
+
+| 模块 | 7.0 现状 | 潜在改进 |
+|------|---------|---------|
+| dict | 两张哈希表渐进 rehash | 单表原地 rehash（减少内存峰值）|
+| listpack | 固定 backlen 字段（1-5字节）| 更紧凑的变长编码 |
+| quicklist | 每节点 listpack 大小固定 | 自适应节点大小 |
+| skiplist | 固定 32 层 | 动态层数上限 |
+| intset | 升级时全量复制 | 增量升级 |
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.4 持久化层面的潜在改进方向
+
+| 问题 | 7.0 现状 | 潜在改进 |
+|------|---------|---------|
+| fork() 延迟 | 大内存实例 fork 可达秒级 | 无 fork 持久化（增量快照）|
+| AOF 文件大小 | INCR 文件可能积累 | 更激进的自动重写策略 |
+| RDB 加载速度 | 单线程加载 | 多线程并行加载 |
+| COW 内存峰值 | 写操作多时 COW 膨胀 | 减少 fork 期间写操作 |
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.5 集群层面的潜在改进方向
+
+| 问题 | 7.0 现状 | 潜在改进 |
+|------|---------|---------|
+| Gossip 消息量 | O(N²) 增长 | 结构化 Gossip（减少冗余）|
+| 故障转移延迟 | 500ms + random | 更快的故障检测 |
+| slot 迁移 | 逐 key 迁移，阻塞 | 批量迁移、异步迁移 |
+| 集群规模 | 推荐 < 1000 节点 | 更大规模支持 |
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.6 内存管理层面的潜在改进方向
+
+| 问题 | 7.0 现状 | 潜在改进 |
+|------|---------|---------|
+| LRU 精度 | 1秒精度，采样近似 | 更高精度时钟 |
+| LFU 衰减 | 分钟级衰减 | 更细粒度衰减 |
+| 碎片整理 | 后台异步，影响性能 | 更智能的整理策略 |
+| 内存统计 | `zmalloc_used_memory()` 有误差 | 更精确的内存追踪 |
+
+> **笔记区**：_（在此记录阅读心得）_
+
+### 24.7 【扩展】若提供 Redis 8.0 源码：完整 diff 对比
+
+> ⚠️ **此节需要 Redis 8.0 源码**，请将源码放置于 `/data/workspace/redis-8.0/`，然后执行以下分析：
+
+**对比方法**：
+```bash
+# 文件级别 diff
+diff -rq /data/workspace/redis-7.0/src/ /data/workspace/redis-8.0/src/ \
+  --include="*.c" --include="*.h" | grep "^Only in\|^Files differ"
+
+# 关键文件 diff
+diff /data/workspace/redis-7.0/src/dict.c /data/workspace/redis-8.0/src/dict.c
+diff /data/workspace/redis-7.0/src/server.h /data/workspace/redis-8.0/src/server.h
+diff /data/workspace/redis-7.0/src/ae.c /data/workspace/redis-8.0/src/ae.c
+
+# 新增文件（8.0 新模块）
+diff -rq /data/workspace/redis-7.0/src/ /data/workspace/redis-8.0/src/ | grep "^Only in redis-8.0"
+```
+
+**重点对比维度**：
+- [ ] `server.h`：新增/修改的数据结构
+- [ ] `dict.c`：哈希表实现变化
+- [ ] `ae.c`：事件循环变化
+- [ ] `networking.c`：网络层变化
+- [ ] `cluster.c`：集群实现变化
+- [ ] `rdb.c` / `aof.c`：持久化变化
+- [ ] `evict.c`：淘汰策略变化
+- [ ] 新增源文件（新功能模块）
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+---
+
+## 第二十五章：Lazy Free 异步删除机制
+
+> 📄 完整分析文档：`src/md/lazyfree/LazyFree-Complete.md` ✅
+>
+> 📌 **来源**：《Redis源码剖析与实战》第17讲 —— Lazy Free会影响缓存替换吗？
+
+- [x] 25.1 为什么需要 Lazy Free（大 key 删除阻塞问题）
+- [x] 25.2 `lazyfree.c` 核心数据结构分析
+- [x] 25.3 `dbAsyncDelete()` vs `dbSyncDelete()` 对比
+- [x] 25.4 后台线程（BIO）如何执行异步释放
+- [x] 25.5 `lazyfree-lazy-eviction` / `lazyfree-lazy-expire` 等配置项
+- [x] 25.6 Lazy Free 与淘汰策略的交互（是否影响缓存替换）
+- [x] 25.7 GDB 验证：大 key 删除路径追踪
+
+### 25.1 为什么需要 Lazy Free
+
+**问题**：`DEL` 一个包含 100 万个元素的 Hash，主线程需要逐个释放内存，可能阻塞数百毫秒。
+
+**解决方案**：`UNLINK` 命令（Redis 4.0+）将对象放入后台线程队列，主线程只做"断开引用"，实际内存释放由 BIO 线程完成。
+
+**源码位置**：`src/lazyfree.c`
+
+**关键配置**：
+```bash
+lazyfree-lazy-eviction   no   # 淘汰时是否异步释放
+lazyfree-lazy-expire     no   # 过期时是否异步释放
+lazyfree-lazy-server-del no   # DEL 命令是否走异步路径
+lazyfree-lazy-user-del   no   # 用户 DEL 是否走异步路径
+lazyfree-lazy-user-flush no   # FLUSHDB/FLUSHALL 是否异步
+```
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+## 第二十六章：客户端/复制缓冲区溢出
+
+> 📄 完整分析文档：`src/md/obuf/OutputBuffer-Complete.md` ✅
+>
+> 📌 **来源**：`networking.c`、`replication.c`、`server.h`、`config.c`
+
+- [x] 26.1 三种缓冲区：输入缓冲区 / 输出缓冲区 / 复制缓冲区
+- [x] 26.2 `client.reply` 链表（输出缓冲区）溢出机制（`_addReplyProtoToList`）
+- [x] 26.3 `client-output-buffer-limit` 配置解析（`checkClientOutputBufferLimits` 双阈值状态机）
+- [x] 26.4 复制缓冲区共享架构（Redis 7.0 `replBufBlock` + `refcount`）
+- [x] 26.5 异步关闭机制（`freeClientAsync` + `CLIENT_CLOSE_ASAP` + `freeClientsInAsyncFreeQueue`）
+- [x] 26.6 生产环境监控（`INFO everything` + `CLIENT LIST omem` + `INFO clients`）
+- [x] 26.7 GDB 验证：C 程序验证 sizeof + redis-cli 验证默认配置
+
+### 26.1 三种缓冲区概览
+
+| 缓冲区 | 位置 | 溢出后果 | 关键配置 |
+|--------|------|---------|---------|
+| 输入缓冲区 | `client.querybuf` | 客户端被强制断开 | `client-query-buffer-limit`（默认1GB）|
+| 输出缓冲区 | `client.buf` + `client.reply` | 客户端被强制断开 | `client-output-buffer-limit` |
+| 复制积压缓冲区 | `server.repl_backlog` | 全量重同步 | `repl-backlog-size`（默认1MB）|
+
+**源码位置**：`src/networking.c`（输入/输出缓冲区）、`src/replication.c`（复制缓冲区）
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+## 第二十七章：热点 Key 与数据倒斜处理
+
+> ✅ **已完成** — 详见 [`src/md/hotkey/HotKey-Complete.md`](hotkey/HotKey-Complete.md)
+
+- [x] 27.1 热点 Key 的成因与危害
+- [x] 27.2 Redis 如何检测热点 Key（`--hotkeys` 参数、`OBJECT FREQ`）
+- [x] 27.3 LFU 计数器在热点检测中的作用（源码级）
+- [x] 27.4 数据倒斜的两种类型：数据量倒斜 vs 访问量倒斜
+- [x] 27.5 Cluster 模式下的 slot 迁移与数据均衡
+- [x] 27.6 客户端侧解决方案：本地缓存 + 读写分离
+- [x] 27.7 GDB 验证：LFU 计数器在高频访问下的变化
+
+### 27.1 热点 Key 检测方法
+
+```bash
+# 方法一：redis-cli --hotkeys（需要 maxmemory-policy 为 LFU 类型）
+./src/redis-cli --hotkeys
+
+# 方法二：OBJECT FREQ（查看单个 key 的 LFU 频率）
+./src/redis-cli OBJECT FREQ mykey
+
+# 方法三：monitor 命令（生产慎用，性能影响大）
+./src/redis-cli MONITOR | grep "GET mykey"
+```
+
+**源码关联**：`src/evict.c` 中 `LFUGetTimeInMinutes()` 和 `LFULogIncr()` 函数
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+## 第二十八章：CPU NUMA 绑核优化
+
+> ✅ **已完成** — 详见 [`src/md/numa/NUMA-Complete.md`](numa/NUMA-Complete.md)
+
+- [x] 28.1 NUMA 架构基础：本地内存 vs 远端内存访问延迟
+- [x] 28.2 Redis 进程绑核的正确姿势（`taskset` / `numactl`）
+- [x] 28.3 IO 线程与主线程的 NUMA 亲和性配置
+- [x] 28.4 `server_cpulist` / `bgsave_cpulist` 等配置项（源码级）
+- [x] 28.5 绑核的副作用：CPU 利用率不均衡
+- [x] 28.6 实测：绑核前后延迟对比
+
+### 28.1 NUMA 架构对 Redis 的影响
+
+**问题**：多 CPU 服务器上，Redis 主线程运行在 CPU0，但内存分配在 CPU1 的 NUMA 节点，跨节点内存访问延迟是本地访问的 2-3 倍。
+
+**Redis 7.0 相关配置**（`src/server.c`）：
+```bash
+server_cpulist          # 主线程绑定的 CPU 列表
+bgsave_cpulist          # RDB/AOF 子进程绑定的 CPU 列表
+aof_rewrite_cpulist     # AOF 重写子进程绑定的 CPU 列表
+bgsave_cpulist          # BGSAVE 子进程绑定的 CPU 列表
+```
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+## 第二十九章：Module 模块系统
+
+> ✅ **已完成** — 详见 [`src/md/module/Module-Complete.md`](module/Module-Complete.md)
+
+- [x] 29.1 Module 系统的设计目标：动态扩展 Redis 功能
+- [x] 29.2 `module.c` 核心数据结构（`RedisModule` / `RedisModuleCtx`）
+- [x] 29.3 模块加载流程：`MODULE LOAD` 命令源码分析
+- [x] 29.4 模块 API：如何注册新命令（`RedisModule_CreateCommand`）
+- [x] 29.5 模块数据类型：如何定义自定义数据类型
+- [x] 29.6 典型模块案例：RedisJSON / RedisSearch 架构分析
+- [x] 29.7 GDB 验证：模块加载过程追踪
+
+**分析进度**：
+- [x] 第一轮：宏观理解（dlopen机制、调用链、阶段划分、数据结构清单）
+- [x] 第二轮：数据结构全景（RedisModule/RedisModuleCtx/RedisModuleKey/RedisModuleCommand/RedisModuleType/moduleValue/RedisModuleBlockedClient/ModuleConfig 全部6项）
+- [x] 第三轮：算法/流程分析（moduleInitModulesSystem/moduleLoad/RM_Init/RM_CreateCommand/RM_CreateDataType/moduleUnload）
+- [x] 第四轮：运行时验证（GDB实测sizeof + offsetof验证）
+- [x] 第五轮：查漏补缺（getapifuncptr设计/RTLD_LOCAL/线程安全GIL/RDB序列化/RM_Call实现）
+
+### 已验证结论：
+
+- `sizeof(RedisModule) = 112`（GDB实测）✅
+- `sizeof(moduleValue) = 16`（2个指针）✅
+- `sizeof(moduleType) = 160`（含18个函数指针回调）✅
+- `sizeof(RedisModuleCtx) = 120`（GDB实测）✅
+- `offsetof(RedisModuleCtx, getapifuncptr) = 0`（必须第一字段，ABI稳定性保证）✅
+- 模块加载：`dlopen(RTLD_NOW|RTLD_LOCAL)` + `dlsym("RedisModule_OnLoad")` ✅
+- 命令注册：`RedisModuleCommandDispatcher` 统一入口 + `CMD_MODULE` 标志 ✅
+- 自定义类型ID：54位名称编码 + 10位编码版本，防冲突 ✅
+- 线程安全：`moduleGIL` 在 `beforeSleep/afterSleep` 之间解锁 ✅
+
+### 29.1 Module 系统概览
+
+**源码位置**：`src/module.c`（~8000行，Redis 最大的单文件之一）
+
+**核心机制**：
+- 模块以动态库（`.so`）形式加载
+- 通过 `RedisModule_Init()` 注册到 Redis
+- 可以注册新命令、新数据类型、定时器、事件回调
+
+```bash
+# 加载模块
+MODULE LOAD /path/to/module.so [args...]
+
+# 查看已加载模块
+MODULE LIST
+
+# 卸载模块
+MODULE UNLOAD module_name
+```
+
+> **笔记区**：_（在此记录阅读心得）_
+
+---
+
+> 📅 **最后更新**：2026-03-05
 >
 > 💡 **使用建议**：每完成一个小节，将 `- [ ]` 改为 `- [x]`，并在笔记区记录关键理解和疑问。

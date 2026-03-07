@@ -6,11 +6,15 @@
 
 ---
 
-## 一、宏观理解
+## 第 0 部分：核心原理 ⭐
 
-### 1.1 解决什么问题
+### 0.1 本质是什么？
 
-**核心问题**：C 语言原生字符串（`char *`）有三个致命缺陷，Redis 无法直接使用：
+**SDS 是对 C 字符串的最小化封装**：在字符串数据前加一个 header，用最小够用的整数类型记录 `len`（已用长度）和 `alloc`（已分配长度），同时保持 `sds = char*` 的类型兼容性。
+
+### 0.2 为什么需要？
+
+C 语言原生字符串（`char *`）有三个致命缺陷，Redis 无法直接使用：
 
 | 缺陷 | 具体问题 | Redis 的影响 |
 |------|---------|------------|
@@ -18,7 +22,34 @@
 | **不是二进制安全的** | 遇到 `\0` 就截断 | 无法存储图片、序列化数据等二进制内容 |
 | **没有预分配机制** | 每次 `strcat` 都要 `realloc` | 频繁 append 操作导致大量内存碎片 |
 
-**SDS 的解法**：在字符串数据前面加一个 header，记录 `len`（已用长度）和 `alloc`（已分配长度），并实现预分配策略。
+Redis 几乎所有字符串数据都需要这三个能力：key、value、命令参数、AOF 缓冲区、网络读缓冲区……如果没有 SDS，每个使用字符串的地方都要自己维护长度和容量，代码重复且容易出错。
+
+### 0.3 怎么解决？
+
+SDS 的核心思路是**在字符串数据前面加一个 header**，记录 `len` 和 `alloc`，并让 `sds` 指针指向 `buf[0]`（而非 header 起始）。这样：
+- `sdslen(s)` = O(1)，直接读 `s[-3]`（type8 的 len 字段）
+- 二进制安全：长度由 `len` 决定，不依赖 `\0`
+- 预分配：`alloc > len` 时 append 不需要 realloc
+
+关键设计决策：**根据字符串长度选择最小够用的整数类型**（5 种 header），避免小字符串浪费大量 header 空间。
+
+### 0.4 为什么这样设计？
+
+**为什么 `sds = char*` 而不是 `sds = struct*`？**
+
+如果 `sds` 是结构体指针，就无法直接传给 `printf`、`strlen` 等 C 标准库函数，需要每次手动取 `.buf` 字段。让 `sds` 指向 `buf[0]`，既能通过负偏移访问 header（`s[-1]` = flags），又能直接当 C 字符串用，零间接层。
+
+**为什么用 `__packed__` 禁止内存对齐？**
+
+如果不 packed，编译器可能在 `flags` 后加 padding，导致 `buf` 不紧跟 `flags`，`s[-1]` 读取的就不是 `flags` 了，整个 SDS 机制崩溃。packed 是 SDS 正确工作的前提。
+
+---
+
+## 第 1 部分：宏观理解
+
+### 1.1 解决什么问题
+
+（见第 0 部分）
 
 ### 1.2 入口与调用链
 
@@ -56,28 +87,39 @@ flowchart TD
 
 ---
 
-## 二、数据结构全景 ⭐
+## 第 2 部分：数据结构全景 ⭐
 
 ### 2.1 问题推导：为什么需要 5 种类型？
 
 **问题**：Redis 中字符串长度差异极大——短的只有几字节（如 `"OK"`），长的可达几百 MB（如大 value）。如果用统一的 `uint64_t` 存 `len`，对于只有 3 字节的字符串，`len` 字段本身就占 8 字节，内存浪费 160%。
 
-**推导过程**：
-```
-需要记录 len 和 alloc
-  → 用什么整数类型？
-  → 字符串 ≤ 31B：用 5 bit 就够了（sdshdr5 把 len 塞进 flags 高 5 位）
-  → 字符串 ≤ 255B：uint8_t（1 字节）
-  → 字符串 ≤ 65535B：uint16_t（2 字节）
-  → 字符串 ≤ 4GB：uint32_t（4 字节）
-  → 更大：uint64_t（8 字节）
-```
+**需要什么信息？**
+- 需要记录 `len`（已用长度）和 `alloc`（已分配长度）
+- 用什么整数类型？取决于字符串最大长度
+- 字符串 ≤ 31B：用 5 bit 就够了（塞进 flags 高 5 位，省掉 len/alloc 字段）
+- 字符串 ≤ 255B：`uint8_t`（1 字节）
+- 字符串 ≤ 65535B：`uint16_t`（2 字节）
+- 字符串 ≤ 4GB：`uint32_t`（4 字节）
+- 更大：`uint64_t`（8 字节）
 
-**推导出的结构**：根据字符串长度选择最小够用的整数类型存 `len/alloc`，节省 header 开销。
+**推导出的结构**：5 种 header，每种只改变 `len/alloc` 的整数类型，其余结构完全相同。
+
+**推导 vs 实际**：推导结果与实际完全一致。唯一的"意外"是 `sdshdr5` 没有 `alloc` 字段（因为 5 bit 只够存 len，没有空间存 alloc），这导致它无法用于动态场景——这是一个设计上的取舍，而非疏漏。
 
 ---
 
 ### 2.2 sdshdr5 — 极短字符串（⚠️ 有重要设计缺陷！）
+
+#### 问题推导
+
+**问题**：字符串长度 ≤ 31 字节时，如何用最少的 header 空间记录长度？
+
+**需要什么信息？**
+- 最朴素方案：`uint8_t len + uint8_t alloc + uint8_t flags` = 3 字节 header
+- 但 len ≤ 31，只需要 5 bit，完全可以塞进 `flags` 的高 5 位
+- 这样 header 只需 1 字节（flags），节省 2 字节
+
+**推导出的结构**：只有 `flags` 字段，高 5 位存 len，低 3 位存类型。
 
 #### 真实数据结构
 
@@ -90,6 +132,8 @@ struct __attribute__ ((__packed__)) sdshdr5 {
     char buf[];
 };
 ```
+
+**推导 vs 实际**：与推导完全一致。注意注释明确说 "sdshdr5 is never used"——因为没有 `alloc` 字段，无法用于动态场景（每次 append 都要 realloc）。
 
 #### 字段完整分析
 
@@ -165,6 +209,18 @@ sdshdr5（总大小：1 字节 header）
 
 ### 2.3 sdshdr8 — 最常用的短字符串类型
 
+#### 问题推导
+
+**问题**：字符串长度 ≤ 255 字节时，如何在支持动态 append 的同时最小化 header 开销？
+
+**需要什么信息？**
+- 需要 `len`（已用）和 `alloc`（已分配），支持 O(1) 判断是否需要扩容
+- len ≤ 255，用 `uint8_t`（1 字节）足够
+- alloc ≤ 255，同样用 `uint8_t`（1 字节）
+- 还需要 `flags`（1 字节）标识类型，供 `s[-1]` 读取
+
+**推导出的结构**：`uint8_t len + uint8_t alloc + uint8_t flags + char buf[]` = 3 字节 header。
+
 #### 真实数据结构
 
 ```c
@@ -176,6 +232,8 @@ struct __attribute__ ((__packed__)) sdshdr8 {
     char buf[];
 };
 ```
+
+**推导 vs 实际**：与推导完全一致。字段顺序是 `len → alloc → flags → buf`，这个顺序使得 `s[-1]` 恰好是 `flags`（`buf` 前一个字节），`s[-3]` 是 `len`（通过 `SDS_HDR(8,s)` 宏访问）。
 
 #### 字段完整分析
 
@@ -318,7 +376,7 @@ typedef char *sds;
 
 ---
 
-## 三、算法/流程分析
+## 第 3 部分：算法/流程分析
 
 ### 3.1 `_sdsnewlen()` — SDS 创建核心函数
 
@@ -548,20 +606,7 @@ sdssetalloc(s, size);  // ★ 注意：alloc 设置为 size，不是 usable
 
 **这是一个潜在的 bug！** 当 `use_realloc=true` 且 `oldtype != type` 时，flags 没有被更新！
 
-让我验证这个推断：
-
-```c
-// 条件：oldtype=SDS_TYPE_32(3), type=SDS_TYPE_16(2)
-// use_realloc = true（因为 type < oldtype && type > SDS_TYPE_8）
-// 执行 realloc 后：
-//   s = (char*)newsh + oldhdrlen（oldhdrlen=9）
-//   s[-1] 指向 newsh[8]，这里是 type32 的 flags 字节，值为 3（SDS_TYPE_32）
-//   但实际上我们想要 type16，flags 应该是 2（SDS_TYPE_16）
-// 结果：s[-1] 仍然是 3，sdslen() 会按 type32 解析，读取 4 字节 len
-//       但 type16 的 len 只有 2 字节，读取结果错误！
-```
-
-**⚠️ 已通过 C 程序验证：这是一个"自洽的设计缺陷"**——flags 类型标记错误（TYPE_32 而非 TYPE_16），但由于所有操作都通过 `s[-1]` 读取 flags 决定偏移，内部一致性得以保持，不会崩溃。详见第四轮验证结果。
+**⚠️ 已通过 C 程序验证：这是一个"自洽的设计缺陷"**——flags 类型标记错误（TYPE_32 而非 TYPE_16），但由于所有操作都通过 `s[-1]` 读取 flags 决定偏移，内部一致性得以保持，不会崩溃。详见第 4 部分验证结果。
 
 ---
 
@@ -579,9 +624,18 @@ void sdsfree(sds s) {
 
 ---
 
-## 四、GDB 验证结果
+## 第 4 部分：运行时验证
 
-### 4.1 验证方法
+### 4.1 验证计划
+
+| 验证目标 | 验证方法 | 预期结果 |
+|---------|---------|---------|
+| 各类型 sizeof | 独立 C 程序 | sdshdr5=1, sdshdr8=3, sdshdr16=5, sdshdr32=9, sdshdr64=17 |
+| sdshdr5 flags 位域 | 独立 C 程序 | flags=0x28 时 type=0(TYPE_5), len=5 |
+| 预分配策略 | 独立 C 程序 | < 1MB 翻倍，>= 1MB 加 1MB |
+| sdsResize 类型降级 | 独立 C 程序 | flags 未更新（自洽缺陷确认） |
+
+### 4.2 验证方法
 
 使用独立 C 程序验证（`tmp-file/verify_sds.c` / `verify_sds2.c` / `verify_sds3.c` / `verify_sds_free.c`）
 
@@ -590,7 +644,7 @@ void sdsfree(sds s) {
 gcc -g -O0 -I src/ verify_sds.c src/sds.c src/zmalloc.c -o verify_sds
 ```
 
-### 4.2 验证结果
+### 4.3 验证结果
 
 #### 结果 1：各类型 sizeof（✅ 与理论一致）
 
@@ -664,7 +718,7 @@ sdsResize(s, 1000, 1) 后:
 
 ---
 
-## 五、查漏补缺
+## 第 5 部分：查漏补缺
 
 ### 5.1 问题清单
 
@@ -696,61 +750,62 @@ uint8_t alloc; /* excluding the header and null terminator */
 
 ---
 
-## 六、数据结构关系图
+## 数据结构关系图
 
 ```mermaid
 classDiagram
     class sds {
         <<typedef char*>>
-        指向 buf[0]
-        通过负偏移访问 header
+        +指向 buf[0]
+        +通过负偏移访问 header
+        +s[-1] = flags
     }
 
     class sdshdr5 {
-        unsigned char flags
-        char buf[]
-        sizeof = 1B
-        len 存在 flags 高5位
-        无 alloc 字段！
+        +unsigned char flags
+        +char buf[]
+        +sizeof = 1B
+        +len 存在 flags 高5位
+        +无 alloc 字段
     }
 
     class sdshdr8 {
-        uint8_t len
-        uint8_t alloc
-        unsigned char flags
-        char buf[]
-        sizeof = 3B
-        最大 255B
+        +uint8_t len
+        +uint8_t alloc
+        +unsigned char flags
+        +char buf[]
+        +sizeof = 3B
+        +最大 255B
     }
 
     class sdshdr16 {
-        uint16_t len
-        uint16_t alloc
-        unsigned char flags
-        char buf[]
-        sizeof = 5B
-        最大 64KB
+        +uint16_t len
+        +uint16_t alloc
+        +unsigned char flags
+        +char buf[]
+        +sizeof = 5B
+        +最大 64KB
     }
 
     class sdshdr32 {
-        uint32_t len
-        uint32_t alloc
-        unsigned char flags
-        char buf[]
-        sizeof = 9B
-        最大 4GB
+        +uint32_t len
+        +uint32_t alloc
+        +unsigned char flags
+        +char buf[]
+        +sizeof = 9B
+        +最大 4GB
     }
 
     class sdshdr64 {
-        uint64_t len
-        uint64_t alloc
-        unsigned char flags
-        char buf[]
-        sizeof = 17B
-        理论无限
+        +uint64_t len
+        +uint64_t alloc
+        +unsigned char flags
+        +char buf[]
+        +sizeof = 17B
+        +理论无限
     }
 
-    sds --> sdshdr5 : s[-1]&7==0
+    sds --> sdshdr5 : s[-1]&7==0（极短只读）
     sds --> sdshdr8 : s[-1]&7==1（最常用）
     sds --> sdshdr16 : s[-1]&7==2
     sds --> sdshdr32 : s[-1]&7==3
@@ -779,9 +834,9 @@ flowchart LR
 
 ---
 
-## 七、总结
+## 总结
 
-### 7.1 数据结构层面
+### 数据结构层面
 
 | 设计点 | 实现方式 | 解决的问题 |
 |--------|---------|-----------|
@@ -791,7 +846,7 @@ flowchart LR
 | **`sdshdr5` 无 alloc** | flags 高 5 位存 len | 极短字符串节省 2 字节 |
 | **`alloc` 字段** | 记录 buf 总容量 | O(1) 判断是否需要扩容 |
 
-### 7.2 算法层面
+### 算法层面
 
 | 算法 | 关键策略 | 时间复杂度 |
 |------|---------|-----------|
@@ -802,7 +857,7 @@ flowchart LR
 | **获取长度** | 直接读 `len` 字段 | O(1) |
 | **释放** | 从 header 起始 free | O(1) |
 
-### 7.3 ✅ 已验证的设计缺陷
+### ✅ 已验证的设计缺陷
 
 **`sdsResize()` 中类型降级时 flags 未更新（自洽缺陷）**：
 - 触发条件：`type < oldtype && type > SDS_TYPE_8`（如 type32 → type16）

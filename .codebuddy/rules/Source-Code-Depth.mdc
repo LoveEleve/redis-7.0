@@ -1,0 +1,80 @@
+---
+description: 
+alwaysApply: true
+enabled: true
+updatedAt: 2026-03-03
+provider: 
+---
+
+# Source-Code-Depth：算法描述必须源码级深度
+
+## 核心要求
+
+**用伪代码描述算法 = 没有深度 = 返工。**
+
+## 硬性要求
+
+### 1. 算法描述禁止伪代码，必须使用真实源码
+
+❌ 禁止：
+```
+// SDS 扩容：如果新长度 < 1MB，分配 2 倍；否则额外加 1MB
+function sdsMakeRoomFor(): if newlen < 1MB: alloc = 2*newlen; else: alloc += 1MB
+```
+
+✅ 必须：
+```c
+// sds.c:201
+sds sdsMakeRoomFor(sds s, size_t addlen) {
+    void *sh, *newsh;
+    size_t avail = sdsavail(s);
+    size_t len, newlen, reqlen;
+    char type, oldtype = s[-1] & SDS_TYPE_MASK;
+    int hdrlen;
+    size_t usable;
+
+    /* Return ASAP if there is enough space left. */
+    if (avail >= addlen) return s;   // ★ 剩余空间足够，直接返回
+
+    len = sdslen(s);
+    sh = (char*)s-sdsHdrSize(oldtype);
+    reqlen = newlen = (len+addlen);
+    assert(newlen > len);   /* Catch size_t overflow */
+    if (newlen < SDS_MAX_PREALLOC)   // ★ SDS_MAX_PREALLOC = 1MB
+        newlen *= 2;                 // ★ 小于 1MB：分配 2 倍（预分配，减少 realloc 次数）
+    else
+        newlen += SDS_MAX_PREALLOC;  // ★ 大于等于 1MB：额外加 1MB（避免过度浪费）
+    // ...
+}
+```
+
+### 2. 每个函数 4 要素
+
+1. **源码文件:行号**（如 `sds.c:201`）
+2. **解决什么问题**（一句话）
+3. **真实源码 + 逐行注释**
+4. **设计决策**（为什么这样做）
+
+### 3. 源码裁剪标准
+
+**保留**：核心逻辑、关键条件判断、状态转换、内存操作
+**省略**：纯日志/调试输出、纯断言（用 `// ... 省略` 标注）
+**禁止省略**：关键分支逻辑、错误处理的分支条件
+
+### 4. 长函数分段
+
+超 100 行函数：先给阶段划分表，再逐阶段贴源码+注释。
+
+### 5. 多策略时必须画对比表
+
+### 6. 深度标准
+
+| 层级 | 是否达标 |
+|------|---------|
+| L1 自然语言概括 | ❌ |
+| L2 伪代码 | ❌ |
+| L3 真实源码+少量注释 | ⚠️ |
+| **L4 真实源码+逐行注释+设计解释** | **✅ 标准** |
+| L5 L4+对比表+状态机图 | ✅✅ |
+
+目标：所有算法描述达到 L4+。

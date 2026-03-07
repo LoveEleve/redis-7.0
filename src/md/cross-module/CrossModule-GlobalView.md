@@ -16,8 +16,8 @@
 flowchart TD
     A["客户端发送 SET key value"] --> B["readQueryFromClient()\nnetworking.c"]
     B --> C["processInputBuffer()\n解析 RESP 协议"]
-    C --> D["processCommand()\nserver.c:3679\n22项检查链"]
-    D --> E["call()\nserver.c:3347"]
+    C --> D["processCommand()\nserver.c:3988\n22项检查链"]
+    D --> E["call()\nserver.c:3635"]
 
     subgraph CALL["call() 内部"]
         E1["dirty = server.dirty\n记录执行前脏数据计数"]
@@ -384,7 +384,449 @@ sequenceDiagram
 
 ---
 
-## 视图三：全局模块依赖关系图
+## 视图三：SET 命令完整生命周期（网络 → 执行 → 响应 → AOF → 复制）
+
+> 这是对视图一的深度补充。视图一聚焦"传播链路"，视图三聚焦"完整生命周期"——从字节进入 TCP 缓冲区，到 `+OK` 回到客户端，再到 AOF 落盘、从节点收到命令，每一步都追踪到函数级别。
+
+### 3.1 完整生命周期时序图
+
+```mermaid
+sequenceDiagram
+    participant Net as TCP 网络层
+    participant IO as IO 线程 / 主线程
+    participant Parse as 协议解析层
+    participant Cmd as 命令执行层
+    participant AOF as AOF 缓冲区
+    participant Repl as 复制缓冲区
+    participant Disk as 磁盘
+    participant Slave as 从节点
+
+    Note over Net,Slave: 阶段一：网络读取（readQueryFromClient, networking.c:2903）
+    Net->>IO: epoll_wait 返回可读事件
+    IO->>IO: readQueryFromClient(conn)\n从 socket 读取字节流到 c->querybuf (SDS)
+    Note right of IO: connRead() 系统调用\n读取最多 PROTO_IOBUF_LEN(16KB) 字节
+
+    Note over Net,Slave: 阶段二：RESP 协议解析（processMultibulkBuffer, networking.c:2459）
+    IO->>Parse: processInputBuffer(c)
+    Parse->>Parse: processMultibulkBuffer(c)\n解析 *3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n
+    Note right of Parse: 解析结果存入 c->argv[]\n c->argc = 3\n argv[0]="SET", argv[1]="foo", argv[2]="bar"
+
+    Note over Net,Slave: 阶段三：命令执行（processCommand → call, server.c）
+    Parse->>Cmd: processCommandAndResetClient(c)\n→ processCommand(c)
+    Cmd->>Cmd: 22项检查（认证/权限/内存/集群等）
+    Cmd->>Cmd: performEvictions()\n内存超限则先淘汰
+    Cmd->>Cmd: call(c, CMD_CALL_FULL)\n记录 dirty_before = server.dirty
+    Cmd->>Cmd: setCommand(c)\n→ setGenericCommand()\n→ setKey() + server.dirty++
+    Cmd->>Cmd: dirty_delta = server.dirty - dirty_before\n= 1（本次修改了1个key）
+    Cmd->>Cmd: alsoPropagate(dbid, argv, argc, AOF|REPL)\n命令入队 server.also_propagate
+
+    Note over Net,Slave: 阶段四：响应写入（addReply, networking.c:438）
+    Cmd->>IO: addReply(c, shared.ok)\n写入 "+OK\r\n" 到 c->buf 或 c->reply 链表
+    Note right of IO: _prepareClientToWrite():\n若无待发数据，加入 pending_write_queue\n等待 beforeSleep() 统一发送
+
+    Note over Net,Slave: 阶段五：传播（propagatePendingCommands, server.c）
+    Cmd->>Cmd: afterCommand(c)\n→ propagatePendingCommands()
+    Cmd->>AOF: feedAppendOnlyFile(dbid, argv, argc)\n将 SET foo bar 序列化为 RESP 格式\n追加到 server.aof_buf (SDS)
+    Cmd->>Repl: replicationFeedSlaves(slaves, dbid, argv, argc)\n将 SET foo bar 写入 replBufBlock 链表
+
+    Note over Net,Slave: 阶段六：AOF 刷盘（flushAppendOnlyFile, aof.c:1062）
+    AOF->>Disk: beforeSleep() → flushAppendOnlyFile()\naofWrite(fd, aof_buf, len) 系统调用 write()\n根据 appendfsync 策略决定是否 fsync()
+
+    Note over Net,Slave: 阶段七：响应发送（writeToClient, networking.c:2116）
+    IO->>Net: beforeSleep() → handleClientsWithPendingWrites()\n→ writeToClient(c, 1)\n→ connWrite() 系统调用发送 "+OK\r\n"
+
+    Note over Net,Slave: 阶段八：复制发送（writeToClient slave 路径）
+    Repl->>Slave: beforeSleep() → handleClientsWithPendingWrites()\n→ writeToClient(slave_client)\n→ _writeToClientSlave()\n从 ref_repl_buf_node 读取数据发送
+```
+
+### 3.2 八个阶段详解
+
+#### 阶段一：网络读取（networking.c:2903）
+
+```c
+void readQueryFromClient(connection *conn) {
+    client *c = connGetPrivateData(conn);
+    size_t readlen = PROTO_IOBUF_LEN;  // ★ 默认读取 16KB
+
+    /* 大参数优化：精确计算剩余字节数，避免多次 read() */
+    if (c->reqtype == PROTO_REQ_MULTIBULK && c->bulklen >= PROTO_MBULK_BIG_ARG) {
+        ssize_t remaining = (size_t)(c->bulklen+2) - (sdslen(c->querybuf)-c->qb_pos);
+        if (remaining > 0) readlen = remaining;  // ★ 精确读取，减少 read() 次数
+    }
+
+    /* 可复用查询缓冲区（7.0 新特性）：多个客户端共享同一个 querybuf */
+    if (c->querybuf == NULL) {
+        if (!thread_reusable_qb_used) {
+            c->querybuf = thread_reusable_qb;          // ★ 使用共享缓冲区
+            c->io_flags |= CLIENT_IO_REUSABLE_QUERYBUFFER;
+            thread_reusable_qb_used = 1;
+        } else {
+            c->querybuf = sdsnewlen(NULL, PROTO_IOBUF_LEN); // ★ 共享缓冲区已被占用，分配私有缓冲区
+        }
+    }
+
+    nread = connRead(c->conn, c->querybuf+qblen, readlen); // ★ 系统调用 read()
+    sdsIncrLen(c->querybuf, nread);
+    // ...
+    processInputBuffer(c);  // ★ 读完立即解析
+}
+```
+
+**设计决策**：
+- `PROTO_IOBUF_LEN = 16KB`：一次读取 16KB，减少系统调用次数
+- 可复用查询缓冲区（`thread_reusable_qb`）：避免每个客户端都分配独立缓冲区，节省内存
+
+#### 阶段二：RESP 协议解析（networking.c:2459）
+
+```c
+int processMultibulkBuffer(client *c) {
+    /* 解析 *3\r\n（参数个数行） */
+    if (c->multibulklen == 0) {
+        serverAssertWithInfo(c, NULL, c->querybuf[c->qb_pos] == '*');
+        ok = string2ll(c->querybuf+1+c->qb_pos, newline-(c->querybuf+1+c->qb_pos), &ll);
+        c->multibulklen = ll;  // ★ 记录参数个数（SET foo bar → 3）
+        c->qb_pos = (newline-c->querybuf)+2;  // ★ 跳过 *3\r\n
+    }
+
+    while(c->multibulklen) {
+        /* 解析 $3\r\n（参数长度行） */
+        if (c->bulklen == -1) {
+            ok = string2ll(c->querybuf+1+c->qb_pos, newline-(c->querybuf+1+c->qb_pos), &ll);
+            c->bulklen = ll;  // ★ 记录当前参数长度（"SET" → 3）
+        }
+
+        /* 解析参数值 */
+        if (sdslen(c->querybuf)-c->qb_pos >= (size_t)(c->bulklen+2)) {
+            /* 零拷贝优化：直接在 querybuf 上创建 robj，避免内存拷贝 */
+            c->argv[c->argc++] = createObject(OBJ_STRING,
+                sdsnewlen(c->querybuf+c->qb_pos, c->bulklen));  // ★ 创建 robj
+            c->qb_pos += c->bulklen+2;  // ★ 跳过参数值 + \r\n
+            c->multibulklen--;
+        }
+    }
+    return C_OK;  // ★ 解析完成，c->argv[] 已填充
+}
+```
+
+**设计决策**：
+- 增量解析：每次 `readQueryFromClient()` 后立即尝试解析，不等待完整命令到达
+- 解析结果直接存入 `c->argv[]`，命令执行层直接使用，无需再次解析
+
+#### 阶段三：命令执行（server.c:3347）
+
+```c
+void call(client *c, int flags) {
+    long long dirty;
+    dirty = server.dirty;          // ★ 记录执行前 dirty 值
+
+    /* 执行命令函数（setCommand → setGenericCommand → setKey + server.dirty++） */
+    c->cmd->proc(c);               // ★ 实际执行
+
+    dirty = server.dirty - dirty;  // ★ 差值 = 本次修改的 key 数量
+    if (dirty < 0) dirty = 0;
+
+    if (flags & CMD_CALL_PROPAGATE) {
+        int propagate_flags = PROPAGATE_NONE;
+        if (dirty) propagate_flags |= (PROPAGATE_AOF|PROPAGATE_REPL); // ★ dirty>0 才传播
+        if (propagate_flags != PROPAGATE_NONE)
+            alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags); // ★ 入队
+    }
+    afterCommand(c);  // ★ 触发 propagatePendingCommands()
+}
+```
+
+**setGenericCommand 中的 dirty 递增（t_string.c:112）**：
+
+```c
+void setGenericCommand(client *c, int flags, robj *key, robj *val, ...) {
+    // ... NX/XX 检查 ...
+    setKey(c, c->db, key, val, setkey_flags);  // ★ 写入 db->dict
+    server.dirty++;                             // ★ 递增全局脏数据计数器
+    notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id); // ★ 发布键空间通知
+    // ...
+    addReply(c, ok_reply ? ok_reply : shared.ok); // ★ 写入响应 "+OK\r\n"
+}
+```
+
+#### 阶段四：响应写入（networking.c:438 / networking.c:384）
+
+```c
+// networking.c:438
+void addReply(client *c, robj *obj) {
+    if (_prepareClientToWrite(c) != C_OK) return;  // ★ 检查是否可写
+
+    if (sdsEncodedObject(obj)) {
+        _addReplyToBufferOrList(c, obj->ptr, sdslen(obj->ptr));
+    }
+}
+
+// networking.c:384
+void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
+    const size_t available = c->buf_usable_size - c->bufpos;
+
+    /* 优先写入固定缓冲区（16KB），避免内存分配 */
+    if (listLength(c->reply) < 1) {
+        size_t reply_len = len > available ? available : len;
+        memcpy(c->buf + c->bufpos, s, reply_len);  // ★ 写入固定缓冲区 c->buf
+        c->bufpos += reply_len;
+        len -= reply_len;
+        s += reply_len;
+    }
+    /* 固定缓冲区满了，溢出到链表 */
+    if (len) {
+        _addReplyProtoToList(c, c->reply, s, len);  // ★ 写入 clientReplyBlock 链表
+    }
+}
+```
+
+**_prepareClientToWrite 中的写队列注册（networking.c:272）**：
+
+```c
+static inline int _prepareClientToWrite(client *c) {
+    // ... 各种 flag 检查 ...
+
+    /* 首次有待发数据时，加入 pending_write_queue */
+    if (!clientHasPendingReplies(c) &&
+        likely(c->running_tid == IOTHREAD_MAIN_THREAD_ID))
+        putClientInPendingWriteQueue(c);  // ★ 加入待写队列，beforeSleep() 统一发送
+
+    return C_OK;
+}
+```
+
+**设计决策**：
+- 两级缓冲区：固定缓冲区（`c->buf`，16KB）+ 动态链表（`c->reply`）
+- 固定缓冲区优先：避免内存分配，适合小响应（如 `+OK\r\n`）
+- 不在命令执行时立即发送，而是加入 `pending_write_queue`，由 `beforeSleep()` 批量发送，减少系统调用次数
+
+#### 阶段五：AOF 写入（aof.c:1309）
+
+```c
+void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
+    sds buf = sdsempty();
+
+    /* 如果当前 DB 与上次不同，先写入 SELECT 命令 */
+    if (dictid != server.aof_selected_db) {
+        buf = sdscatprintf(buf, "*2\r\n$6\r\nSELECT\r\n$%lu\r\n%d\r\n", ...);
+        server.aof_selected_db = dictid;  // ★ 更新当前 DB 记录
+    }
+
+    /* 将命令序列化为 RESP 格式 */
+    buf = catAppendOnlyGenericCommand(buf, argc, argv);
+    // SET foo bar → "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"
+
+    /* 追加到 AOF 缓冲区 */
+    if (server.aof_state == AOF_ON || ...) {
+        server.aof_buf = sdscatlen(server.aof_buf, buf, sdslen(buf)); // ★ 追加到 aof_buf
+    }
+    sdsfree(buf);  // ★ 释放临时 buf，aof_buf 已保存副本
+}
+```
+
+**设计决策**：
+- 不直接写磁盘，先写 `server.aof_buf`（SDS 缓冲区），由 `beforeSleep()` 统一刷盘
+- 这样可以将多条命令合并成一次 `write()` 系统调用，减少 IO 次数
+
+#### 阶段六：AOF 刷盘（aof.c:1062）
+
+```c
+void flushAppendOnlyFile(int force) {
+    if (sdslen(server.aof_buf) == 0) {
+        /* 缓冲区为空但 everysec 模式下可能需要补 fsync */
+        if (server.aof_fsync == AOF_FSYNC_EVERYSEC && ...) goto try_fsync;
+        return;
+    }
+
+    /* everysec 模式：如果后台 fsync 还在进行，最多等待 2 秒 */
+    if (server.aof_fsync == AOF_FSYNC_EVERYSEC && !force) {
+        if (sync_in_progress) {
+            if (server.unixtime - server.aof_flush_postponed_start < 2) return; // ★ 最多推迟 2 秒
+            server.aof_delayed_fsync++;  // ★ 超过 2 秒强制写入，记录延迟次数
+        }
+    }
+
+    /* 系统调用 write()：将 aof_buf 写入内核页缓存 */
+    nwritten = aofWrite(server.aof_fd, server.aof_buf, sdslen(server.aof_buf)); // ★ write()
+
+try_fsync:
+    /* 根据 appendfsync 策略决定是否 fsync() */
+    if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
+        redis_fsync(server.aof_fd);  // ★ always：每次都 fsync，最安全但最慢
+    } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
+               server.unixtime > server.aof_last_fsync) {
+        if (!sync_in_progress)
+            aof_background_fsync(server.aof_fd); // ★ everysec：后台线程 fsync，每秒一次
+        // no：不 fsync，依赖 OS 刷盘
+    }
+}
+```
+
+**三种 appendfsync 策略对比**：
+
+| 策略 | write() | fsync() | 数据安全 | 性能 |
+|------|---------|---------|---------|------|
+| `always` | 每次命令 | 每次命令（同步） | 最安全（最多丢 0 条） | 最慢 |
+| `everysec` | 每次事件循环 | 每秒一次（后台线程） | 较安全（最多丢 1 秒数据） | 较快 |
+| `no` | 每次事件循环 | 不调用（OS 决定） | 最不安全 | 最快 |
+
+#### 阶段七：复制缓冲区写入（replication.c:323）
+
+```c
+void feedReplicationBuffer(char *s, size_t len) {
+    while(len > 0) {
+        listNode *ln = listLast(server.repl_buffer_blocks);
+        replBufBlock *tail = ln ? listNodeValue(ln) : NULL;
+
+        /* 优先追加到尾部 block（避免频繁分配） */
+        if (tail && tail->size > tail->used) {
+            size_t copy = min(tail->size - tail->used, len);
+            memcpy(tail->buf + tail->used, s, copy);  // ★ 追加到尾部 block
+            tail->used += copy;
+            server.master_repl_offset += copy;  // ★ 更新主节点复制偏移量
+            s += copy; len -= copy;
+        }
+
+        if (len) {
+            /* 尾部 block 已满，分配新 block */
+            size_t limit = max(server.repl_backlog_size / 16, PROTO_REPLY_CHUNK_BYTES);
+            size_t size = min(max(len, PROTO_REPLY_CHUNK_BYTES), limit);
+            tail = zmalloc_usable(size + sizeof(replBufBlock), &usable_size);
+            tail->size = usable_size - sizeof(replBufBlock);
+            tail->refcount = 0;  // ★ 引用计数初始为 0
+            tail->repl_offset = server.master_repl_offset + 1;  // ★ 记录起始偏移量
+            memcpy(tail->buf, s, copy);
+            listAddNodeTail(server.repl_buffer_blocks, tail);  // ★ 加入链表尾部
+        }
+
+        /* 更新每个从节点的引用位置 */
+        listIter li;
+        listRewind(server.slaves, &li);
+        while((ln = listNext(&li))) {
+            client *slave = ln->value;
+            if (!canFeedReplicaReplBuffer(slave)) continue;
+            if (slave->ref_repl_buf_node == NULL) {
+                slave->ref_repl_buf_node = start_node;  // ★ 从节点指向新 block
+                ((replBufBlock *)listNodeValue(start_node))->refcount++;  // ★ 引用计数+1
+            }
+        }
+    }
+}
+```
+
+**设计决策（Redis 7.0 新架构）**：
+- Redis 6.x：每个从节点有独立的输出缓冲区，相同数据被复制 N 份（N = 从节点数量）
+- Redis 7.0：所有从节点共享同一个 `replBufBlock` 链表，通过 `ref_repl_buf_node` 指针各自记录读取位置，内存占用从 O(N) 降为 O(1)
+
+#### 阶段八：响应发送（networking.c:2116）
+
+```c
+int writeToClient(client *c, int handler_installed) {
+    if (unlikely(clientTypeIsSlave(c))) {
+        /* 从节点客户端：从 replBufBlock 链表读取数据发送 */
+        while(_clientHasPendingRepliesSlave(c)) {
+            int ret = _writeToClientSlave(c, &nwritten);  // ★ 从 ref_repl_buf_node 读取
+            if (ret == C_ERR) break;
+        }
+    } else {
+        /* 普通客户端：从 c->buf 和 c->reply 链表读取数据发送 */
+        while (_clientHasPendingRepliesNonSlave(c)) {
+            int ret = _writeToClientNonSlave(c, &nwritten);  // ★ 从 c->buf/c->reply 读取
+            if (ret == C_ERR) break;
+            /* 单次最多发送 NET_MAX_WRITES_PER_EVENT 字节，避免饥饿其他客户端 */
+            if (totwritten > NET_MAX_WRITES_PER_EVENT && is_normal_client) break;
+        }
+    }
+}
+```
+
+### 3.3 八个阶段的数据结构流转图
+
+```mermaid
+flowchart LR
+    subgraph NET["网络层"]
+        A["TCP socket\n字节流"]
+    end
+
+    subgraph PARSE["解析层"]
+        B["c->querybuf\nSDS 缓冲区\n（可复用）"]
+        C["c->argv[]\nrobj* 数组\n（解析结果）"]
+    end
+
+    subgraph EXEC["执行层"]
+        D["db->dict\ndict 哈希表\n（实际存储）"]
+        E["server.dirty\nlong long\n（脏数据计数）"]
+        F["server.also_propagate\nredisOpArray\n（传播队列）"]
+    end
+
+    subgraph RESP["响应层"]
+        G["c->buf\n固定缓冲区 16KB"]
+        H["c->reply\nclientReplyBlock 链表"]
+    end
+
+    subgraph PERSIST["持久化层"]
+        I["server.aof_buf\nSDS 缓冲区"]
+        J["AOF 文件\n（磁盘）"]
+    end
+
+    subgraph REPL["复制层"]
+        K["replBufBlock 链表\n（共享复制缓冲区）"]
+        L["slave->ref_repl_buf_node\n（从节点读取位置）"]
+    end
+
+    A -->|"connRead()\nread() 系统调用"| B
+    B -->|"processMultibulkBuffer()\nRESP 解析"| C
+    C -->|"setKey()\n写入"| D
+    C -->|"server.dirty++\n递增"| E
+    E -->|"dirty>0\nalsoPropagate()"| F
+    C -->|"addReply()\n写入响应"| G
+    G -->|"溢出时"| H
+    F -->|"feedAppendOnlyFile()"| I
+    I -->|"flushAppendOnlyFile()\nwrite()+fsync()"| J
+    F -->|"replicationFeedSlaves()\nfeedReplicationBuffer()"| K
+    K -->|"引用"| L
+    G -->|"writeToClient()\nwrite() 系统调用"| A
+    L -->|"_writeToClientSlave()\nwrite() 系统调用"| A
+```
+
+### 3.4 关键时序：同一事件循环内的执行顺序
+
+```mermaid
+gantt
+    title 一次事件循环内的执行顺序（单条 SET 命令）
+    dateFormat X
+    axisFormat %s
+
+    section beforeSleep()
+    activeExpireCycle(FAST)     :a1, 0, 1
+    flushAppendOnlyFile()       :a2, 1, 2
+    handleClientsWithPendingWrites() :a3, 2, 3
+
+    section aeProcessEvents()
+    epoll_wait()                :b1, 3, 4
+
+    section 读事件处理
+    readQueryFromClient()       :c1, 4, 5
+    processInputBuffer()        :c2, 5, 6
+    processCommand()            :c3, 6, 7
+    call() → setCommand()       :c4, 7, 8
+    addReply("+OK")             :c5, 8, 9
+    propagatePendingCommands()  :c6, 9, 10
+    feedAppendOnlyFile()        :c7, 10, 11
+    replicationFeedSlaves()     :c8, 11, 12
+
+    section 下一次事件循环 beforeSleep()
+    flushAppendOnlyFile()       :d1, 12, 13
+    handleClientsWithPendingWrites() :d2, 13, 14
+```
+
+**关键时序结论**：
+1. `addReply()` 在 `propagatePendingCommands()` **之前**执行：客户端先收到 `+OK`，AOF 和复制是异步的
+2. `flushAppendOnlyFile()` 在 `beforeSleep()` 中执行：AOF 落盘发生在**下一次**事件循环开始前，而非命令执行时
+3. 从节点收到数据也在 `beforeSleep()` 的 `handleClientsWithPendingWrites()` 中发送：同样是异步的
+
+---
+
+## 视图四：全局模块依赖关系图
 
 ```mermaid
 classDiagram
@@ -458,12 +900,32 @@ classDiagram
 1. **dirty 是命令传播的开关**：`call()` 通过执行前后的 `server.dirty` 差值决定是否传播，而非判断命令类型，这使得"空操作"（如 `SET` 一个已存在的相同值）也能正确跳过传播
 2. **`also_propagate` 是传播的缓冲队列**：所有需要传播的命令（包括过期删除、内存淘汰产生的 DEL）都先入队，最后由 `propagatePendingCommands()` 统一处理，保证 AOF 和复制看到的命令序列一致
 3. **AOF 和复制在 `propagateNow()` 分叉**：同一个函数同时写 AOF 缓冲区和复制缓冲区，保证两者内容完全一致
+4. **SET 命令经历 8 个阶段**：网络读取 → RESP 解析 → 命令执行 → 响应写入 → 传播入队 → AOF 缓冲 → 复制缓冲 → 异步发送。其中阶段 1-5 在同一次事件循环的读事件处理中完成，阶段 6-8 在下一次 `beforeSleep()` 中完成
+5. **响应先于 AOF 落盘**：`addReply()` 在 `propagatePendingCommands()` 之前执行，客户端收到 `+OK` 时 AOF 可能还未 fsync，这是 Redis 的性能优先设计（`always` 模式除外）
+6. **两级响应缓冲区**：固定缓冲区（`c->buf`，16KB）优先，溢出时使用 `clientReplyBlock` 链表，避免小响应的内存分配开销
+7. **复制缓冲区 O(1) 内存（Redis 7.0）**：所有从节点共享同一个 `replBufBlock` 链表，通过 `ref_repl_buf_node` 指针各自记录读取位置，内存占用从 O(N×数据量) 降为 O(数据量)
 
 ### 算法层面
 
 1. **三种清理机制互补**：惰性删除（访问时触发）+ 定期删除（定时触发）+ 内存淘汰（内存超限触发），三者共同保证内存不泄漏
 2. **从节点不主动删除**：过期 key 在从节点上"逻辑过期"（返回 nil）但不实际删除，等待主节点的 DEL 命令，这是主从一致性的关键设计
 3. **传播路径统一**：无论是命令执行、过期删除还是内存淘汰，最终都通过 `propagatePendingCommands()` → `propagateNow()` → `feedAppendOnlyFile()` + `replicationFeedSlaves()` 这条统一路径落地
+4. **批量 IO 是性能关键**：`addReply()` 不立即发送，`feedAppendOnlyFile()` 不立即落盘，都是先写缓冲区，由 `beforeSleep()` 统一批量处理，将 N 次系统调用合并为 1 次
+5. **可复用查询缓冲区（Redis 7.0）**：`thread_reusable_qb` 让同一线程的多个客户端共享查询缓冲区，减少内存分配，但同一时刻只有一个客户端可以使用
+
+### 跨模块数据结构汇总
+
+| 数据结构 | 所属模块 | 生命周期 | 跨模块作用 |
+|---------|---------|---------|-----------|
+| `c->querybuf` (SDS) | networking | 读事件期间 | 网络层→解析层的字节流载体 |
+| `c->argv[]` (robj*[]) | networking | 命令执行期间 | 解析层→执行层的参数传递 |
+| `server.dirty` (long long) | server | 全局持久 | 执行层→传播层的开关信号 |
+| `server.also_propagate` (redisOpArray) | server | 命令执行期间 | 传播队列，统一 AOF 和复制 |
+| `c->buf` + `c->reply` | networking | 响应发送前 | 执行层→网络层的响应缓冲 |
+| `server.aof_buf` (SDS) | aof | beforeSleep 前 | 执行层→磁盘的 AOF 缓冲 |
+| `replBufBlock` 链表 | replication | 从节点追上前 | 执行层→从节点的复制缓冲 |
+| `db->dict` (dict*) | db | 全局持久 | 实际 KV 存储，所有模块共享 |
+| `db->expires` (dict*) | db | 全局持久 | 过期时间存储，expire/evict 共享 |
 
 ---
 
@@ -473,3 +935,5 @@ classDiagram
 > - 主从复制：`src/md/replication/Replication-Complete.md`
 > - 过期键处理：`src/md/expire/Expire-Complete.md`
 > - 内存淘汰：`src/md/evict/Evict-Complete.md`
+> - 网络层：`src/md/networking/Networking-Complete.md`
+> - 事件循环：`src/md/ae/aeProcessEvents-Complete.md`

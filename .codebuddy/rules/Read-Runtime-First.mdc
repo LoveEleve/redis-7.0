@@ -1,0 +1,97 @@
+---
+description: 运行时优先法：先不读代码，直接GDB看实际运行数据，建立真实认知后再回去读源码。适合"静态看代码看不懂走哪个分支"
+alwaysApply: false
+enabled: true
+updatedAt: 2026-03-03
+provider: 
+---
+
+# Read-Runtime-First：运行时优先法
+
+## 适用场景
+- 静态看代码看不懂走哪个分支
+- 不确定某个值在运行时到底是多少
+- 想确认某个函数在实际运行中是否真的被调用了
+
+## 核心原则
+**不要猜，去看。先让代码跑起来，用 GDB 看到真实数据，再回去理解源码。**
+
+## 标准运行环境
+```bash
+# 启动 Redis（debug 模式，不持久化）
+/data/workspace/redis-7.0/src/redis-server --loglevel debug --save "" --daemonize no
+
+# GDB 调试
+gdb /data/workspace/redis-7.0/src/redis-server
+
+# redis-cli 发送命令
+/data/workspace/redis-7.0/src/redis-cli
+```
+
+## 执行步骤
+
+### Step 1：明确要验证的问题
+- "走哪个分支" → 在分支处设断点，看命中哪个
+- "这个值是多少" → 在赋值后设断点，打印值
+- "这个函数被调用几次" → 设断点并计数
+
+### Step 2：设计 GDB 操作计划
+
+### Step 3：编写 GDB 脚本文件（必须用文件，不用 -ex 参数）
+
+```gdb
+# verify_dict_rehash.gdb
+set pagination off
+set logging on
+set logging file /data/workspace/redis-7.0/src/md/tmp-file/dict/gdb_output.txt
+
+file /data/workspace/redis-7.0/src/redis-server
+
+break dictRehash
+commands
+  silent
+  printf "=== dictRehash called: rehashidx=%ld, ht_used[0]=%lu ===\n", $rdi->rehashidx, $rdi->ht_used[0]
+  continue
+end
+
+run --loglevel debug --save ""
+```
+
+### Step 4：执行调试，记录所有输出
+
+### Step 5：用运行时数据反哺源码理解
+
+### Step 6：输出分析结论
+1. **验证问题**
+2. **GDB 操作记录**
+3. **原始数据**（GDB 输出关键部分）
+4. **数据解读**
+5. **结论**
+6. **源码映证**
+
+## GDB 常用命令速查
+
+```gdb
+b 文件:行号              # 设断点
+b 函数名                 # 函数入口断点
+r 参数...               # 运行
+c                       # 继续
+n                       # 下一行（不进入函数）
+s                       # 下一行（进入函数）
+bt                      # 调用栈
+p 变量                  # 打印变量值
+p/x 变量               # 十六进制打印
+p sizeof(类型)          # 类型大小
+x/10gx 地址             # 打印10个8字节（十六进制）
+info locals             # 当前帧所有局部变量
+```
+
+## 注意事项
+- **先写计划再动手**，不要漫无目的地调试
+- GDB 脚本文件统一放在 `src/md/tmp-file/` 下对应子目录
+- 记录 GDB 的原始输出，这是最有价值的一手数据
+
+## 源码项目路径
+- Redis 源码：`/data/workspace/redis-7.0/src/`
+- GDB 调试目标：`/data/workspace/redis-7.0/src/redis-server`
+- 临时文件目录：`/data/workspace/redis-7.0/src/md/tmp-file/`

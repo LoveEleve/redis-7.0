@@ -1,0 +1,75 @@
+---
+description: 分层剥离法：把复杂代码按层剥离，先看核心骨干逻辑。适合"这段代码太复杂看不懂"
+alwaysApply: false
+enabled: true
+updatedAt: 2026-03-03
+provider: 
+---
+
+# Read-Layered：分层剥离法
+
+## 适用场景
+- "这段代码太复杂，看不懂"
+- 一个函数几百行，宏、条件编译、错误处理混在一起
+
+## 核心原则
+**复杂代码之所以复杂，是因为多个关注点交织在一起。把它们一层层剥开，每次只关注一个层面。**
+
+## Redis 源码中常见的"层"
+
+| 层 | 内容 | 处理方式 |
+|----|------|---------|
+| 第1层 | **日志/Trace** | `serverLog`、`redisLog` → 直接忽略 |
+| 第2层 | **断言/检查** | `serverAssert`、`redisAssert` → 记下检查条件，然后忽略 |
+| 第3层 | **统计/计数** | `server.stat_*++` → 忽略 |
+| 第4层 | **错误处理** | `addReplyError`、`goto err` → 标记后忽略，只看正常路径 |
+| 第5层 | **平台分支** | `#ifdef HAVE_EPOLL` → 只看 Linux epoll 分支 |
+| 第6层 | **宏展开** | `dictGetKey(he)` → 展开看真实访问 |
+| 第7层 | **性能优化** | fast path / slow path → 先只看 slow path |
+| **剩下的** | **核心逻辑** | 这才是真正要理解的代码 |
+
+## 执行步骤
+
+### Step 1：原始代码快照（记录总行数）
+
+### Step 2：逐层剥离
+- 每剥一层，用注释标记：`/* [日志] */`、`/* [断言] */`
+- 直到剩下核心逻辑
+
+### Step 3：理解核心骨干
+- 用自然语言写出伪代码（不超过 20 行）
+- 标注每一步的目的
+
+### Step 4：按需回填
+- 理解了核心逻辑后，根据需要回填被剥离的层
+
+### Step 5：输出分析结论
+1. **核心逻辑伪代码**（≤20行）
+2. **各层标注**：哪些代码属于哪一层
+3. **关键宏展开**
+4. **正常路径 vs 异常路径**
+
+## Redis 常见宏速查
+
+```c
+// 内存分配
+zmalloc(size)     → 带内存追踪的 malloc
+zfree(ptr)        → 带内存追踪的 free
+zmalloc_usable(size, &usable) → 返回实际分配大小
+
+// 对象引用计数
+incrRefCount(o)   → o->refcount++
+decrRefCount(o)   → o->refcount--; if 0 then free
+
+// 字典操作
+dictGetKey(he)    → (he)->key
+dictGetVal(he)    → (he)->v.val
+dictSetVal(d,he,v) → (he)->v.val = (v)
+
+// SDS
+sdslen(s)         → 通过 s[-1] 读取 flags 判断类型，返回 len
+sdsMakeRoomFor(s,n) → 确保 s 有 n 字节可用空间
+```
+
+## 源码项目路径
+- Redis 源码根目录：`/data/workspace/redis-7.0/src/`

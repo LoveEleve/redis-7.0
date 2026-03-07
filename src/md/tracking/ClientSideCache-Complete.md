@@ -4,7 +4,7 @@
 
 ---
 
-## 零、核心原理
+## 第 0 部分：核心原理 ⭐
 
 ### 0.1 解决什么问题
 
@@ -39,7 +39,7 @@ Redis 是内存数据库，但客户端每次读取数据都要走网络，在�
 
 ---
 
-## 一、数据结构全景 ⭐
+## 第 1 部分：数据结构全景 ⭐
 
 ### 1.1 涉及的数据结构清单
 
@@ -187,7 +187,7 @@ list *tracking_pending_keys;  /* tracking invalidation keys pending to flush */
 
 ---
 
-## 二、算法/流程分析
+## 第 2 部分：算法/流程分析
 
 ### 2.1 整体流程图
 
@@ -577,7 +577,7 @@ void trackingLimitUsedSlots(void) {
 
 ---
 
-## 三、运行时验证
+## 第 3 部分：运行时验证
 
 ### 3.1 验证计划
 
@@ -637,7 +637,7 @@ $ ./src/redis-cli SET mykey newval
 
 ---
 
-## 四、数据结构关系图
+## 数据结构关系图
 
 ```mermaid
 classDiagram
@@ -694,7 +694,7 @@ classDiagram
 
 ---
 
-## 五、总结
+## 总结
 
 ### 5.1 数据结构层面
 
